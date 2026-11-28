@@ -24,8 +24,8 @@ Confirmed working in game: loose files and plugins from the roots load.
 
 ```
 # highest priority first
-root=/storage/emulated/0/Skyrim/mods/library/SkyUI
-root=/storage/emulated/0/Skyrim/mods/library/Unofficial Skyrim Patch
+root=/storage/emulated/0/Skyrim/mods/profiles/Default/SkyUI
+root=/storage/emulated/0/Skyrim/mods/profiles/Default/Unofficial Skyrim Patch
 ```
 
 Blank lines and `#` comments are ignored. A bare path is accepted as well as
@@ -33,9 +33,11 @@ Blank lines and `#` comments are ignored. A bare path is accepted as well as
 `modvfs.c` stores the string as given and the runtime joins it with the game
 directory. `LB_MODS` overrides the manifest path for desktop testing.
 
-Skyrim Mod Loader extracts each mod once into `<game>/mods/library/<name>` and
-lists only the enabled ones, so a mod enabled in several profiles is stored
-once and enabling it is a manifest edit.
+Skyrim Mod Loader extracts each profile's mods into
+`<game>/mods/profiles/<profile>/<name>` and lists only the enabled ones, so
+enabling or reordering is a manifest edit and no mod files are copied into
+`Data`. Each profile owns its own library, so the same mod may appear in two
+profiles as independent copies.
 
 A root contains what would otherwise sit directly in `Data`, so
 `<root>/Textures/fire.dds` replaces `Data/Textures/fire.dds`. Nothing is
