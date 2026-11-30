@@ -57,9 +57,15 @@ static int host_data_rel(const char *host, char *rel, size_t relsz) {
 
 /* data_rel (lowercased) -> winning host path, or a cached miss. Keys repeat
    across opens (sounds, scripts), so this keeps a modded install from
-   stat-ing every root again for every open. */
-#define MODCACHE_SLOTS 2048
-static struct { int used; char *key; int hit; char val[1024]; } g_modcache[MODCACHE_SLOTS];
+   stat-ing every root again for every open.
+
+   Open addressing with a bounded probe and eviction. A fixed table without
+   eviction filled after a few thousand distinct paths and then made every
+   later lookup walk and case-compare the whole table, which dominated startup
+   with a large mod list. */
+#define MODCACHE_SLOTS (1 << 17)
+#define MODCACHE_MAXPROBE 24
+static struct { char *key; char *val; int hit; } g_modcache[MODCACHE_SLOTS];
 static int g_modcache_rev = -1;
 static pthread_mutex_t g_modcache_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -71,9 +77,89 @@ static unsigned modcache_hash(const char *s) {
 static void modcache_reset_locked(void) {
     for (int i = 0; i < MODCACHE_SLOTS; i++) {
         free(g_modcache[i].key);
+        free(g_modcache[i].val);
         g_modcache[i].key = NULL;
-        g_modcache[i].used = 0;
+        g_modcache[i].val = NULL;
+        g_modcache[i].hit = 0;
     }
+}
+
+/* Per-(root, directory) memo: the case-corrected host path of a mod root's
+   Data-relative directory ("" is the root itself), or a miss when that root
+   has no such directory. Resolving a deep path component by component for
+   every root on every lookup is expensive; most roots lack most directories,
+   so this answers each (root, directory) once per manifest revision. */
+#define DIRMEMO_SLOTS (1 << 15)
+#define DIRMEMO_MAXPROBE 16
+static struct { char *key; char *host; } g_dirmemo[DIRMEMO_SLOTS];
+static int g_dirmemo_rev = -1;
+static pthread_mutex_t g_dirmemo_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void dirmemo_reset_locked(void) {
+    for (int i = 0; i < DIRMEMO_SLOTS; i++) {
+        free(g_dirmemo[i].key);
+        free(g_dirmemo[i].host);
+        g_dirmemo[i].key = NULL;
+        g_dirmemo[i].host = NULL;
+    }
+}
+
+/* Copies the host path of root `ri`'s directory `dir_rel` into `out` and
+   returns 1, or returns 0 when the root has no such directory. */
+static int root_dir_host(int ri, const char *dir_rel, char *out, size_t outsz) {
+    const char *root = modvfs_root(ri);
+    if (!root || !*root) return 0;
+    if (!dir_rel[0]) { snprintf(out, outsz, "%s", root); return 1; }
+
+    char key[1024];
+    if (snprintf(key, sizeof key, "%d|%s", ri, dir_rel) >= (int)sizeof key) return 0;
+    unsigned h = modcache_hash(key);
+    pthread_mutex_lock(&g_dirmemo_mu);
+    if (g_dirmemo_rev != modvfs_revision()) { dirmemo_reset_locked(); g_dirmemo_rev = modvfs_revision(); }
+    for (int p = 0; p <= DIRMEMO_MAXPROBE; p++) {
+        int i = (int)((h + (unsigned)p) & (DIRMEMO_SLOTS - 1));
+        if (!g_dirmemo[i].key) break;
+        if (!strcmp(g_dirmemo[i].key, key)) {
+            if (!g_dirmemo[i].host) { pthread_mutex_unlock(&g_dirmemo_mu); return 0; }
+            snprintf(out, outsz, "%s", g_dirmemo[i].host);
+            pthread_mutex_unlock(&g_dirmemo_mu);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_dirmemo_mu);
+
+    char cand[1024];
+    char *host = NULL;
+    if (snprintf(cand, sizeof cand, "%s/%s", root, dir_rel) < (int)sizeof cand && resolve_ci(cand))
+        host = strdup(cand);
+
+    pthread_mutex_lock(&g_dirmemo_mu);
+    if (g_dirmemo_rev != modvfs_revision()) { dirmemo_reset_locked(); g_dirmemo_rev = modvfs_revision(); }
+    int slot = -1;
+    for (int p = 0; p <= DIRMEMO_MAXPROBE; p++) {
+        int i = (int)((h + (unsigned)p) & (DIRMEMO_SLOTS - 1));
+        if (!g_dirmemo[i].key || !strcmp(g_dirmemo[i].key, key)) { slot = i; break; }
+    }
+    if (slot < 0) {
+        slot = (int)((h + DIRMEMO_MAXPROBE) & (DIRMEMO_SLOTS - 1));
+        free(g_dirmemo[slot].key);
+        free(g_dirmemo[slot].host);
+        g_dirmemo[slot].key = NULL;
+        g_dirmemo[slot].host = NULL;
+    }
+    int ok;
+    if (g_dirmemo[slot].key) {  /* another thread got there first */
+        free(host);
+        ok = g_dirmemo[slot].host != NULL;
+        if (ok) snprintf(out, outsz, "%s", g_dirmemo[slot].host);
+    } else {
+        g_dirmemo[slot].key = strdup(key);
+        g_dirmemo[slot].host = host;
+        ok = host != NULL;
+        if (ok) snprintf(out, outsz, "%s", host);
+    }
+    pthread_mutex_unlock(&g_dirmemo_mu);
+    return ok;
 }
 
 /* Highest-priority mod root that provides `data_rel`; 1 and the host path in
@@ -84,43 +170,64 @@ static int modvfs_find_data(const char *data_rel, char *out, size_t outsz) {
     pthread_mutex_lock(&g_modcache_mu);
     if (g_modcache_rev != modvfs_revision()) { modcache_reset_locked(); g_modcache_rev = modvfs_revision(); }
     int state = -1;
-    for (int p = 0; p < MODCACHE_SLOTS; p++) {
+    for (int p = 0; p <= MODCACHE_MAXPROBE; p++) {
         int i = (int)((h + (unsigned)p) & (MODCACHE_SLOTS - 1));
-        if (!g_modcache[i].used) break;
-        if (g_modcache[i].key && !strcasecmp(g_modcache[i].key, data_rel)) {
+        if (!g_modcache[i].key) break;
+        if (!strcasecmp(g_modcache[i].key, data_rel)) {
             state = g_modcache[i].hit;
-            if (state) snprintf(out, outsz, "%s", g_modcache[i].val);
+            if (state && g_modcache[i].val) snprintf(out, outsz, "%s", g_modcache[i].val);
             break;
         }
     }
     pthread_mutex_unlock(&g_modcache_mu);
     if (state >= 0) return state;
 
+    /* Split into the parent directory and the file name so each root is tested
+       for the directory once and reused across every file it holds. */
+    char paren[1024], base[512];
+    const char *sl = strrchr(data_rel, '/');
+    if (sl) {
+        size_t pl = (size_t)(sl - data_rel);
+        if (pl >= sizeof paren) pl = sizeof paren - 1;
+        memcpy(paren, data_rel, pl);
+        paren[pl] = 0;
+        snprintf(base, sizeof base, "%s", sl + 1);
+    } else {
+        paren[0] = 0;
+        snprintf(base, sizeof base, "%s", data_rel);
+    }
+
     char winner[1024];
-    int hit = 0;
-    for (int i = 0; i < modvfs_root_count() && !hit; i++) {
-        const char *root = modvfs_root(i);
-        if (!root || !*root) continue;
-        char cand[1024];
-        if (snprintf(cand, sizeof cand, "%s/%s", root, data_rel) >= (int)sizeof cand) continue;
+    int hit = 0, nroots = modvfs_root_count();
+    for (int i = 0; i < nroots && !hit; i++) {
+        char hd[1024];
+        if (!root_dir_host(i, paren, hd, sizeof hd)) continue;
+        char cand[1400];
+        if (snprintf(cand, sizeof cand, "%s/%s", hd, base) >= (int)sizeof cand) continue;
         if (resolve_ci(cand)) { snprintf(winner, sizeof winner, "%s", cand); hit = 1; }
     }
 
     pthread_mutex_lock(&g_modcache_mu);
-    for (int p = 0; p < MODCACHE_SLOTS; p++) {
+    if (g_modcache_rev != modvfs_revision()) { modcache_reset_locked(); g_modcache_rev = modvfs_revision(); }
+    int slot = -1;
+    for (int p = 0; p <= MODCACHE_MAXPROBE; p++) {
         int i = (int)((h + (unsigned)p) & (MODCACHE_SLOTS - 1));
-        if (!g_modcache[i].used) {
-            g_modcache[i].used = 1;
-            g_modcache[i].key = strdup(data_rel);
-            g_modcache[i].hit = hit;
-            if (hit) snprintf(g_modcache[i].val, sizeof g_modcache[i].val, "%s", winner);
-            break;
-        }
-        if (g_modcache[i].key && !strcasecmp(g_modcache[i].key, data_rel)) {
-            g_modcache[i].hit = hit;
-            if (hit) snprintf(g_modcache[i].val, sizeof g_modcache[i].val, "%s", winner);
-            break;
-        }
+        if (!g_modcache[i].key || !strcasecmp(g_modcache[i].key, data_rel)) { slot = i; break; }
+    }
+    if (slot < 0) {
+        slot = (int)((h + MODCACHE_MAXPROBE) & (MODCACHE_SLOTS - 1));
+        free(g_modcache[slot].key);
+        free(g_modcache[slot].val);
+        g_modcache[slot].key = NULL;
+        g_modcache[slot].val = NULL;
+    }
+    char *ck = strdup(data_rel);
+    if (ck) {
+        free(g_modcache[slot].key);
+        g_modcache[slot].key = ck;
+        g_modcache[slot].hit = hit;
+        free(g_modcache[slot].val);
+        g_modcache[slot].val = hit ? strdup(winner) : NULL;
     }
     pthread_mutex_unlock(&g_modcache_mu);
     if (hit) snprintf(out, outsz, "%s", winner);
@@ -149,10 +256,9 @@ static MEnt *modvfs_merge_dir(const char *data_rel, int *count) {
     for (int li = 0; li <= nroots; li++) {
         char dir[1024];
         if (li < nroots) {
-            const char *root = modvfs_root(li);
-            if (!root || !*root) continue;
-            if (snprintf(dir, sizeof dir, "%s/%s", root, data_rel) >= (int)sizeof dir) continue;
-            if (!resolve_ci(dir)) continue;
+            /* A root that has no such directory is skipped without walking and
+               case-fixing its whole path (memoised per root and directory). */
+            if (!root_dir_host(li, data_rel, dir, sizeof dir)) continue;
         } else {
             snprintf(dir, sizeof dir, "%s/Data/%s", g_game_dir, data_rel);
             resolve_ci(dir);
